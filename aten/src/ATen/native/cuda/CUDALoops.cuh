@@ -642,6 +642,122 @@ static void launch_legacy_kernel_manual_unroll(int64_t N, const func_t& f) {
   elementwise_kernel_manual_unroll<nt, vt, func_t><<<grid, block, 0, stream>>>(N, f);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
+
+// Non-contiguous iterators whose innermost dim is dense in every operand (a column slice of a wider row-major
+// tensor, for example the C -> D copy in addmm) used to go through elementwise_kernel_manual_unroll one element
+// per lane: 2 B per lane for bf16, so a wave32 store covers half a 128 B line. Here the offset calculator runs on
+// the vector index space instead (dim 0 counted in vectors of vec_size elements), and each work item moves
+// vec_size elements of every operand with one vector load / store.
+template <int arg_index>
+struct rowvec_load_helper {
+  template <typename args_t, int vec_size, typename array_t, typename offset_t>
+  static __device__ void apply(args_t (&args)[vec_size], const array_t& data, const offset_t& offsets,
+                               std::integral_constant<int, vec_size>) {
+    using arg_t = std::tuple_element_t<arg_index, args_t>;
+    auto v = *reinterpret_cast<const memory::aligned_vector<arg_t, vec_size>*>(data[arg_index + 1] + offsets[arg_index + 1]);
+    #pragma unroll
+    for (int j = 0; j < vec_size; j++) {
+      std::get<arg_index>(args[j]) = v.val[j];
+    }
+  }
+};
+
+template <int vec_size, int nt, int vt, typename func_t, typename array_t, typename oc_t>
+C10_LAUNCH_BOUNDS_2(nt, 4)
+__global__ void rowvec_elementwise_kernel(int N, func_t f, array_t data, oc_t oc) {
+  using traits = function_traits<func_t>;
+  using arg0_t = typename traits::result_type;
+  using args_t = typename traits::ArgsTuple;
+  int idx = nt * vt * blockIdx.x + threadIdx.x;
+  args_t args[vt][vec_size];
+  typename oc_t::offset_type offsets[vt];
+  #pragma unroll
+  for (int i = 0; i < vt; i++) {
+    if (idx + nt * i < N) {
+      offsets[i] = oc.get(idx + nt * i);
+      memory::detail::static_unroll<rowvec_load_helper, traits::arity>::with_args(args[i], data, offsets[i], std::integral_constant<int, vec_size>{});
+    }
+  }
+  #pragma unroll
+  for (int i = 0; i < vt; i++) {
+    if (idx + nt * i < N) {
+      memory::aligned_vector<arg0_t, vec_size> out;
+      #pragma unroll
+      for (int j = 0; j < vec_size; j++) {
+        out.val[j] = c10::guts::apply(f, args[i][j]);
+      }
+      *reinterpret_cast<memory::aligned_vector<arg0_t, vec_size>*>(data[0] + offsets[i][0]) = out;
+    }
+  }
+}
+
+template <typename func_t, typename array_t>
+static bool launch_rowvec_kernel(const TensorIteratorBase& iter, const func_t& f, array_t data) {
+  using traits = function_traits<func_t>;
+  constexpr int ntensors = traits::arity + 1;
+  if (iter.ndim() < 2 || iter.ndim() > MAX_DIMS) {
+    return false;
+  }
+  // vector width from the widest operand, 16 B per lane, and the pointer alignment of every operand
+  int vec_size = std::min<int>(memory::can_vectorize_up_to<func_t>(data), 8);
+  for (int arg = 0; arg < ntensors; arg++) {
+    vec_size = std::min<int>(vec_size, 16 / iter.element_size(arg));
+  }
+  const int64_t inner = iter.shape()[0];
+  auto fits = [&](int v) {
+    if (v < 2 || inner % v != 0) {
+      return false;
+    }
+    for (int arg = 0; arg < ntensors; arg++) {
+      const int64_t es = iter.element_size(arg);
+      if (iter.strides(arg)[0] != es) {
+        return false;
+      }
+      for (int d = 1; d < iter.ndim(); d++) {
+        if (iter.strides(arg)[d] % (es * v) != 0) {
+          return false;
+        }
+      }
+    }
+    return true;
+  };
+  while (vec_size >= 2 && !fits(vec_size)) {
+    vec_size /= 2;
+  }
+  if (vec_size < 2) {
+    return false;
+  }
+  std::array<int64_t, MAX_DIMS> sizes;
+  std::array<std::array<int64_t, MAX_DIMS>, ntensors> strides;
+  std::array<const int64_t*, ntensors> stride_ptrs;
+  for (int d = 0; d < iter.ndim(); d++) {
+    sizes[d] = d == 0 ? inner / vec_size : iter.shape()[d];
+  }
+  for (int arg = 0; arg < ntensors; arg++) {
+    for (int d = 0; d < iter.ndim(); d++) {
+      strides[arg][d] = d == 0 ? iter.element_size(arg) * vec_size : iter.strides(arg)[d];
+    }
+    stride_ptrs[arg] = strides[arg].data();
+  }
+  auto oc = OffsetCalculator<ntensors>(iter.ndim(), sizes.data(), stride_ptrs.data());
+  const int64_t N = iter.numel() / vec_size;
+  constexpr int nt = 128, vt = 4;
+  dim3 grid((N + nt * vt - 1) / (nt * vt));
+  auto stream = at::cuda::getCurrentCUDAStream();
+  switch (vec_size) {
+    case 8:
+      rowvec_elementwise_kernel<8, nt, vt><<<grid, nt, 0, stream>>>(N, f, data, oc);
+      break;
+    case 4:
+      rowvec_elementwise_kernel<4, nt, vt><<<grid, nt, 0, stream>>>(N, f, data, oc);
+      break;
+    default:
+      rowvec_elementwise_kernel<2, nt, vt><<<grid, nt, 0, stream>>>(N, f, data, oc);
+      break;
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return true;
+}
 #endif
 
 template <typename traits, typename func_t, typename index_t, size_t... INDEX>
@@ -720,6 +836,11 @@ void gpu_kernel_impl_nocast(TensorIteratorBase& iter, const func_t& f) {
   if (contiguous) {
     return launch_vectorized_kernel(numel, f, data);
   }
+#ifdef USE_ROCM
+  if (launch_rowvec_kernel(iter, f, data)) {
+    return;
+  }
+#endif
   auto offset_calc = ::make_offset_calculator<traits::arity + 1>(iter);
 #ifndef USE_ROCM
   constexpr int unroll_factor = sizeof(arg0_t) >= 4 ? 2 : 4;
