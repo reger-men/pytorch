@@ -229,13 +229,11 @@ static bool isInputCompliesAddmmCudaLt(
   );
 }
 
-#ifndef USE_ROCM
-// A 2D tensor can be handed to cuBLASLt as long as it is row-major, possibly
-// with padding between rows, which the leading dimension expresses.
+// A 2D tensor can be handed to cuBLASLt / hipBLASLt as long as it is row-major,
+// possibly with padding between rows, which the leading dimension expresses.
 static bool isRowMajorWithValidLeadingDim(const Tensor& t) {
   return t.dim() == 2 && t.stride(1) == 1 && t.stride(0) >= t.sizes()[1];
 }
-#endif
 
 static bool canUseAddmmCudaLtWithDistinctCAndD(
     Tensor& result,
@@ -243,11 +241,9 @@ static bool canUseAddmmCudaLtWithDistinctCAndD(
     const Tensor& mat1,
     const Tensor& mat2,
     bool disable_addmm_cuda_lt) {
-#ifdef USE_ROCM
-  // isInputCompliesAddmmCudaLt() deliberately keeps 2D `self` away from
-  // hipBLASLt, and this path has no ROCm coverage, so stay off it entirely.
-  return false;
-#else
+  // On ROCm disable_addmm_cuda_lt already folds in hipBLASLt arch support and the
+  // preferred backend (isGloballyDisabledAddmmCudaLt), so the same guards apply.
+  // Without this path every 2D-C addmm on ROCm pays a full C -> D copy first.
   if (disable_addmm_cuda_lt) {
     return false;
   }
@@ -295,7 +291,6 @@ static bool canUseAddmmCudaLtWithDistinctCAndD(
   // D unwritten, which is only correct while C has already been copied into D
   // and the two pointers alias.
   return mat1.sizes()[0] > 1 && mat2.sizes()[0] > 1 && mat2.sizes()[1] > 1;
-#endif
 }
 
 template <typename scalar_t>
